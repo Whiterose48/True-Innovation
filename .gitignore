@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+data/warehouse.duckdb
+data/bronze/
+app/weights.pt
+sample_images/*.jpg
+.env

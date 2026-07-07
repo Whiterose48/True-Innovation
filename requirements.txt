@@ -1,0 +1,22 @@
+# Core pipeline
+numpy
+pillow
+opencv-python
+duckdb
+
+# Model
+torch
+torchvision
+
+# API
+fastapi
+uvicorn[standard]
+python-multipart
+
+# Dashboard
+streamlit
+pandas
+
+# LINE integration (optional — only needed to run the live /webhook)
+line-bot-sdk
+python-dotenv
