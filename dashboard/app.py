@@ -12,9 +12,8 @@ import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import config  # noqa: E402
-from app.pipeline import init_db, gold_summary  # noqa: E402
-import duckdb  # noqa: E402
+import config  # noqa: E402,F401
+from app.pipeline import init_db, gold_summary, recent_records  # noqa: E402
 
 st.set_page_config(page_title="Oral Screening Dashboard", page_icon="🦷", layout="wide")
 st.title("🦷 Oral Screening — Public Health Dashboard")
@@ -48,10 +47,4 @@ if not station_df.empty:
     st.dataframe(station_df, use_container_width=True)
 
 st.subheader("Recent records")
-con = duckdb.connect(str(config.WAREHOUSE))
-recent = con.execute(
-    "SELECT captured_at, station, pred_label, ROUND(confidence,2) conf, "
-    "triage_level, refer FROM gold ORDER BY captured_at DESC LIMIT 25"
-).df()
-con.close()
-st.dataframe(recent, use_container_width=True)
+st.dataframe(recent_records(25), use_container_width=True)

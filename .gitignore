@@ -3,6 +3,11 @@ __pycache__/
 .venv/
 data/warehouse.duckdb
 data/bronze/
+data/_raw/
+data/train/
+data/val/
 app/weights.pt
 sample_images/*.jpg
 .env
+app/weights_dental.pt
+data/train_dental/

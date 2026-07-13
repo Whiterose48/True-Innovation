@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import config
+from app import oral_systemic
 from app.inference import Prediction
 
 
@@ -23,6 +24,13 @@ class Triage:
 
 
 def triage(pred: Prediction) -> Triage:
+    """Map any model output (lesion OR dental) to a traffic-light level.
+
+    Driven by the oral_systemic knowledge base so both models share one path:
+      healthy        -> green
+      urgent (OSCC)  -> red
+      anything else  -> yellow (see a dentist)
+    """
     label, conf = pred.label, pred.confidence
 
     # Low confidence anywhere -> caution, ask to retake / consult
@@ -34,26 +42,13 @@ def triage(pred: Prediction) -> Triage:
             refer=False,
         )
 
-    if label == "Healthy":
-        return Triage(
-            "green",
-            "ไม่พบความผิดปกติ",
-            "ดูแลสุขอนามัยช่องปากตามปกติ และตรวจซ้ำเป็นระยะ",
-            refer=False,
-        )
+    info = oral_systemic.info_for(label)
 
-    if label == "OPMD":
-        return Triage(
-            "yellow",
-            "พบรอยโรคที่ควรเฝ้าระวัง (OPMD)",
-            "พบลักษณะรอยโรคก่อนมะเร็งที่ควรติดตาม แนะนำนัดพบทันตแพทย์เพื่อตรวจยืนยันภายใน 1–2 สัปดาห์",
-            refer=True,
-        )
+    if label.lower() == "healthy":
+        return Triage("green", info.th_name, info.action, refer=False)
 
-    # OSCC
-    return Triage(
-        "red",
-        "พบสัญญาณเสี่ยงสูง — ควรส่งต่อทันที",
-        "พบลักษณะที่มีความเสี่ยงสูง ควรพบทันตแพทย์/แพทย์เฉพาะทางโดยเร็วที่สุดเพื่อตรวจวินิจฉัยยืนยัน",
-        refer=True,
-    )
+    if info.urgent:   # OSCC — highest priority
+        return Triage("red", info.th_name, info.action, refer=True)
+
+    # OPMD + all dental conditions (caries, gingivitis, ...) -> see a dentist
+    return Triage("yellow", info.th_name, info.action, refer=True)

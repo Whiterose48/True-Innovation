@@ -65,8 +65,24 @@ class LightweightOralCNN(nn.Module):
         return self.fc(self.drop(x))
 
 
-def build_model() -> LightweightOralCNN:
-    return LightweightOralCNN()
+def build_model(arch: str = "custom", num_classes: int = config.NUM_CLASSES,
+                pretrained: bool = False) -> nn.Module:
+    """Build a classifier by architecture name.
+
+    "custom"             : the from-scratch LightweightOralCNN above.
+    "mobilenet_v3_large" : ImageNet-pretrained backbone with a new head —
+                           the right choice when training data is scarce
+                           (hundreds of images), still fast on CPU.
+    """
+    if arch == "custom":
+        return LightweightOralCNN(num_classes)
+    if arch == "mobilenet_v3_large":
+        from torchvision import models
+        weights = models.MobileNet_V3_Large_Weights.DEFAULT if pretrained else None
+        m = models.mobilenet_v3_large(weights=weights)
+        m.classifier[3] = nn.Linear(m.classifier[3].in_features, num_classes)
+        return m
+    raise ValueError(f"unknown arch: {arch!r}")
 
 
 def param_count(model: nn.Module) -> int:

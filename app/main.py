@@ -11,6 +11,15 @@ from __future__ import annotations
 import io
 import os
 
+# MUST load .env BEFORE importing config: config reads PUBLIC_BASE_URL /
+# LINE_* from os.environ at import time, so loading .env afterwards would be
+# too late and the stale hardcoded default URL would win (dead pose images).
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 import numpy as np
 from PIL import Image
 from fastapi import FastAPI, UploadFile, File, Request, HTTPException
@@ -18,13 +27,8 @@ from fastapi.staticfiles import StaticFiles
 
 import config
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()  # read .env if present (LINE creds)
-except ImportError:
-    pass
-
 from app.pipeline import run_pipeline
+from app import privacy
 
 app = FastAPI(title="Oral Screening Prototype", version="0.1.0")
 # serve pose example images (referenced by the how-to Flex over the tunnel)
@@ -33,15 +37,35 @@ app.mount("/static", StaticFiles(directory=str(config.STATIC_DIR)), name="static
 LINE_SECRET = os.getenv("LINE_CHANNEL_SECRET")
 LINE_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN")
 
+if not os.getenv("PUBLIC_BASE_URL"):
+    # quick tunnels (trycloudflare/ngrok) mint a NEW url every start — a stale
+    # default means broken Flex images + a dead webhook in the LINE console.
+    print("[main] WARNING: PUBLIC_BASE_URL not set in .env — Flex images will "
+          f"use the stale default {config.PUBLIC_BASE_URL}\n"
+          "[main]          run ./start_demo.sh (it writes the fresh tunnel URL "
+          "into .env), then update the webhook URL in the LINE console.")
+
 
 def _read_image(raw: bytes) -> np.ndarray:
     img = Image.open(io.BytesIO(raw)).convert("RGB")
     return np.array(img)
 
 
+@app.on_event("startup")
+def _warm():
+    """Load the classifier (and lazily the torch weights) at boot, not on the
+    first user's image. A LINE reply_token is valid for ~1 min and one use —
+    paying model-load latency mid-request risks blowing that window."""
+    from app.inference import get_classifier
+    clf = get_classifier()
+    print(f"[main] classifier warm ({clf.mode} mode)")
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "line_enabled": bool(LINE_SECRET and LINE_TOKEN)}
+    from app.inference import get_classifier
+    return {"status": "ok", "line_enabled": bool(LINE_SECRET and LINE_TOKEN),
+            "model_mode": get_classifier().mode}
 
 
 @app.post("/predict")
@@ -73,10 +97,18 @@ if LINE_SECRET and LINE_TOKEN:
         from linebot.v3.messaging import (
             Configuration, ApiClient, MessagingApi, MessagingApiBlob,
             ReplyMessageRequest, FlexMessage, FlexContainer, TextMessage,
+            QuickReply, QuickReplyItem, MessageAction,
         )
         from linebot.v3.webhooks import (
             MessageEvent, ImageMessageContent, TextMessageContent, FollowEvent)
         from linebot.v3.exceptions import InvalidSignatureError
+
+        def _consent_quick_reply():
+            """One-tap consent chips — no typing needed (smooth for judges)."""
+            return QuickReply(items=[
+                QuickReplyItem(action=MessageAction(label="✅ ยินยอม", text="ยินยอม")),
+                QuickReplyItem(action=MessageAction(label="วิธีใช้งาน", text="วิธีใช้งาน")),
+            ])
 
         _parser = WebhookParser(LINE_SECRET)
         _cfg = Configuration(access_token=LINE_TOKEN)
@@ -132,20 +164,31 @@ async def webhook(request: Request):
             # user just added the bot -> send our own welcome (replaces the
             # default greeting once you disable it in OA Manager)
             if isinstance(ev, FollowEvent):
+                # welcome + one-tap consent up front, so scanning is friction-free
                 try:
                     api.reply_message(ReplyMessageRequest(
                         reply_token=ev.reply_token,
-                        messages=[TextMessage(text=_WELCOME)]))
+                        messages=[TextMessage(
+                            text=_WELCOME + "\n\nกดปุ่ม \"✅ ยินยอม\" ด้านล่างเพื่อเริ่มใช้งาน",
+                            quick_reply=_consent_quick_reply())]))
                 except Exception as e:
                     print(f"[webhook] follow reply error: {e}")
                 continue
             if not isinstance(ev, MessageEvent):
                 continue
             try:
+                uid = getattr(ev.source, "user_id", "line-user")
                 if isinstance(ev.message, ImageMessageContent):
+                    # PDPA gate: no image is downloaded, processed, or stored
+                    # until the user has accepted the current privacy notice.
+                    if not privacy.has_consent(uid):
+                        api.reply_message(ReplyMessageRequest(
+                            reply_token=ev.reply_token,
+                            messages=[TextMessage(text=privacy.PRIVACY_NOTICE,
+                                                  quick_reply=_consent_quick_reply())]))
+                        continue
                     raw = blob.get_message_content(ev.message.id)
                     image = _read_image(raw)
-                    uid = getattr(ev.source, "user_id", "line-user")
                     res = run_pipeline(image, user_id=uid, station="line")
                     if res.rejected:
                         msg = TextMessage(text=f"⚠️ ภาพไม่ผ่านการตรวจสอบ: {res.qc.reason}\nกรุณาถ่ายใหม่ในที่แสงสว่างและให้ชัด")
@@ -154,10 +197,29 @@ async def webhook(request: Request):
                                           contents=FlexContainer.from_dict(res.flex["contents"]))
                     api.reply_message(ReplyMessageRequest(reply_token=ev.reply_token, messages=[msg]))
                 elif isinstance(ev.message, TextMessageContent):
-                    from app.flex import build_help_flex, build_scan_flex
                     text = (ev.message.text or "").strip()
-                    fx = (build_help_flex(config.PUBLIC_BASE_URL) if "วิธีใช้" in text
-                          else build_scan_flex(config.PUBLIC_BASE_URL))
+                    # PDPA consent + erasure commands
+                    if "ยินยอม" in text:
+                        # consent -> flow straight into the scan guide (no dead end)
+                        privacy.record_consent(uid)
+                        from app.flex import build_scan_flex
+                        fx = build_scan_flex(config.PUBLIC_BASE_URL)
+                        api.reply_message(ReplyMessageRequest(
+                            reply_token=ev.reply_token, messages=[
+                                TextMessage(text="✅ รับความยินยอมแล้ว เริ่มถ่ายได้เลย (ยกเลิกได้: พิมพ์ \"ลบข้อมูลของฉัน\")"),
+                                FlexMessage(alt_text=fx["altText"],
+                                            contents=FlexContainer.from_dict(fx["contents"]))]))
+                        continue
+                    if "ลบข้อมูล" in text:
+                        n = privacy.erase(uid)
+                        api.reply_message(ReplyMessageRequest(
+                            reply_token=ev.reply_token, messages=[TextMessage(
+                                text=f"🗑️ ลบข้อมูลของคุณเรียบร้อยแล้ว ({n} ภาพ) และยกเลิกความยินยอมแล้ว")]))
+                        continue
+                    from app.flex import route_text
+                    fx = route_text(text, config.PUBLIC_BASE_URL)
+                    if fx is None:
+                        continue   # unrecognized text -> stay silent (no spam)
                     msg = FlexMessage(alt_text=fx["altText"],
                                       contents=FlexContainer.from_dict(fx["contents"]))
                     api.reply_message(ReplyMessageRequest(
